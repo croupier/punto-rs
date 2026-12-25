@@ -140,7 +140,7 @@ impl Engine {
             return;
         };
         if event.value == 1
-            && event.code == *cfg.pause_hotkey.last().unwrap()
+            && cfg.pause_hotkey.contains(&event.code)
             && self.held.matches(&cfg.pause_hotkey)
         {
             self.paused = !self.paused;
@@ -160,6 +160,25 @@ impl Engine {
             return;
         }
         if event.value == 0 {
+            // Отпустили лишний зажатый ключ, и набор стал ровно комбо:
+            // нажатие клавиш комбо не успело совпасть — даём шанс сейчас.
+            let phrase = if self.held.matches(&cfg.phrase_hotkey) {
+                Some(true)
+            } else if self.held.matches(&cfg.hotkey) {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(phrase) = phrase {
+                let trigger = *if phrase {
+                    &cfg.phrase_hotkey
+                } else {
+                    &cfg.hotkey
+                }
+                .last()
+                .unwrap();
+                self.begin_fix(phrase, trigger);
+            }
             return;
         }
         self.last_input = now;
@@ -168,29 +187,17 @@ impl Engine {
             self.invalidate();
             return;
         }
-        let phrase = if event.code == *cfg.phrase_hotkey.last().unwrap()
+        let phrase = if cfg.phrase_hotkey.contains(&event.code)
             && self.held.matches(&cfg.phrase_hotkey)
         {
             Some(true)
-        } else if event.code == *cfg.hotkey.last().unwrap() && self.held.matches(&cfg.hotkey) {
+        } else if cfg.hotkey.contains(&event.code) && self.held.matches(&cfg.hotkey) {
             Some(false)
         } else {
             None
         };
         if let Some(phrase) = phrase {
-            let strokes = if phrase {
-                self.buffer.phrase()
-            } else {
-                self.buffer.last_word()
-            };
-            if !strokes.is_empty() {
-                self.pending = Some(PendingFix {
-                    strokes: strokes.to_vec(),
-                    phrase,
-                    trigger: event.code,
-                    ready_at: None,
-                });
-            }
+            self.begin_fix(phrase, event.code);
             return;
         }
         if self.held.matches(&cfg.layout_switch) {
@@ -210,6 +217,22 @@ impl Engine {
             self.buffer.push(event.code, self.held.shift());
         } else {
             self.invalidate();
+        }
+    }
+
+    fn begin_fix(&mut self, phrase: bool, trigger: u16) {
+        let strokes = if phrase {
+            self.buffer.phrase()
+        } else {
+            self.buffer.last_word()
+        };
+        if !strokes.is_empty() {
+            self.pending = Some(PendingFix {
+                strokes: strokes.to_vec(),
+                phrase,
+                trigger,
+                ready_at: None,
+            });
         }
     }
 
@@ -283,6 +306,56 @@ mod tests {
             self.tap(keys::KEY_INSERT);
             self.ready()
         }
+    }
+
+    #[test]
+    fn shift_order_probe() {
+        fn press(now: &mut Instant, e: &mut Engine, cfg: &Config, code: u16, value: i32) {
+            *now += Duration::from_millis(5);
+            e.observe(
+                DeviceEvent::Key(KeyEvent {
+                    device_id: 1,
+                    code,
+                    value,
+                }),
+                cfg,
+                *now,
+            );
+        }
+        let cfg = Config {
+            session_guard: false,
+            hotkey: vec![42, 54],
+            ..Config::default()
+        };
+        let mut now = Instant::now();
+        let mut attempt = |first: u16, second: u16| {
+            let mut e = Engine::new(&cfg, now);
+            press(&mut now, &mut e, &cfg, 16, 1);
+            press(&mut now, &mut e, &cfg, 16, 0);
+            press(&mut now, &mut e, &cfg, first, 1);
+            press(&mut now, &mut e, &cfg, second, 1);
+            press(&mut now, &mut e, &cfg, first, 0);
+            press(&mut now, &mut e, &cfg, second, 0);
+            now += Duration::from_millis(31);
+            e.take_ready(&cfg, now).is_some()
+        };
+        let left_first = attempt(42, 54);
+        let right_first = attempt(54, 42);
+        assert!(left_first, "левый→правый должен срабатывать");
+        assert!(right_first, "правый→левый должен срабатывать");
+        // Комбо нажатое, пока последняя буква ещё зажата: фикс по отпусканию буквы.
+        let mut e = Engine::new(&cfg, now);
+        press(&mut now, &mut e, &cfg, 16, 1);
+        press(&mut now, &mut e, &cfg, 42, 1);
+        press(&mut now, &mut e, &cfg, 54, 1);
+        press(&mut now, &mut e, &cfg, 16, 0);
+        press(&mut now, &mut e, &cfg, 42, 0);
+        press(&mut now, &mut e, &cfg, 54, 0);
+        now += Duration::from_millis(31);
+        assert!(
+            e.take_ready(&cfg, now).is_some(),
+            "фикс должен родиться при отпускании буквы"
+        );
     }
 
     #[test]
