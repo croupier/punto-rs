@@ -151,12 +151,33 @@ fn snapshot(connection: &Connection) -> Result<Option<String>, dbus::Error> {
     let properties = session.get_all("org.freedesktop.login1.Session")?;
     let string = |name: &str| properties.get(name).and_then(|v| v.0.as_str());
     let boolean = |name: &str| properties.get(name).and_then(|v| v.0.as_i64());
+    // Plasma иногда оставляет LockedHint=yes после разблокировки. На KDE
+    // блокировку экрана реализует отдельный процесс kscreenlocker_greet:
+    // если сессия активна, а процесса нет — флаг залип, вводим коррекцию.
+    let locked = match (boolean("LockedHint"), boolean("Active"), string("Desktop")) {
+        (Some(1), Some(1), Some(desktop))
+            if desktop.split(':').any(|part| part.eq_ignore_ascii_case("KDE")) =>
+        {
+            let uid = properties.get("User").and_then(|v| {
+                v.0.as_iter()
+                    .and_then(|mut items| items.next())
+                    .and_then(|uid| uid.as_i64())
+                    .and_then(|uid| u32::try_from(uid).ok())
+            });
+            if uid.is_some_and(|uid| !locker_running(uid)) {
+                Some(0)
+            } else {
+                Some(1)
+            }
+        }
+        (value, _, _) => value,
+    };
     let allowed = allowed_session(
         string("Type"),
         string("Class"),
         string("Desktop"),
         boolean("Active"),
-        boolean("LockedHint"),
+        locked,
         boolean("Remote"),
     );
     let (current, _): (String, Path<'static>) =
@@ -166,6 +187,36 @@ fn snapshot(connection: &Connection) -> Result<Option<String>, dbus::Error> {
 
 pub fn check() -> Result<Option<String>, dbus::Error> {
     snapshot(&Connection::new_system()?)
+}
+
+fn is_locker_comm(name: &str) -> bool {
+    // /proc/<pid>/comm обрезан до 15 символов: kscreenlocker_greet → kscreenlocker_g.
+    name.starts_with("kscreenlocker_g")
+}
+
+fn locker_running(uid: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    entries.filter_map(|entry| entry.ok()).any(|entry| {
+        let path = entry.path();
+        let Ok(comm) = std::fs::read_to_string(path.join("comm")) else {
+            return false;
+        };
+        if !is_locker_comm(comm.trim()) {
+            return false;
+        }
+        std::fs::read_to_string(path.join("status"))
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Uid:"))
+                    .and_then(|fields| fields.split_whitespace().next())
+                    .and_then(|value| value.parse::<u32>().ok())
+            })
+            .is_some_and(|owner| owner == uid)
+    })
 }
 
 fn allowed_session(
